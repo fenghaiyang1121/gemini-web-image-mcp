@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "gemini-web-image": {
+      "command": "python",
+      "args": [
+        "/absolute/path/to/gemini-web-image-mcp/server.py"
+      ]
+    }
+  }
+}

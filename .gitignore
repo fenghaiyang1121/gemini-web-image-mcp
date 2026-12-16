@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Runtime logs & local outputs
+*.log
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.zip
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
