@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Web Image Bridge (MCP)",
-  "version": "1.5.11",
+  "version": "1.5.12",
   "description": "连接本地 MCP Server 与已登录的 gemini.google.com 网页版，通过真实 DOM 操作生成图片并下载高分辨率原图。",
   "permissions": [
     "tabs",

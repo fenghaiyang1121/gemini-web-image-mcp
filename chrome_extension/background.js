@@ -3,7 +3,7 @@
 // content.js 仅执行 10ms 级原子 DOM 指令，彻底根治 Chrome 后台标签页 60 秒定时器冻结问题！
 
 const DEFAULT_PORT = 18923;
-const EXT_VERSION = "1.5.11";
+const EXT_VERSION = "1.5.12";
 const KEEPALIVE_ALARM = "gemini_web_image_keepalive";
 const GEMINI_APP_URL = "https://gemini.google.com/app";
 const MAX_OPEN_MANAGED_TABS = 12; // 最多同时常驻 12 个托管 Gemini 标签页（匹配 10 路并行），超出自动休眠释放内存（保留永久对话 URL）
@@ -700,6 +700,7 @@ async function sendToContentWithInject(tabId, message) {
 let activationQueueTail = Promise.resolve();
 let activationPendingCount = 0;
 const savedOrigActiveTabByWindow = new Map();
+const savedMinimizedWindows = new Set();
 
 async function withBriefTabActivation(tabId, fn) {
   activationPendingCount += 1;
@@ -714,6 +715,15 @@ async function withBriefTabActivation(tabId, fn) {
           savedOrigActiveTabByWindow.set(windowId, actives[0].id);
         }
       }
+      // 若 Chrome 窗口处于最小化状态，以 focused: false 后台无感唤醒合成器（绝不抢用户当前焦点），防止点击/渲染被挂起
+      try {
+        const win = await chrome.windows.get(windowId);
+        if (win && win.state === "minimized") {
+          savedMinimizedWindows.add(windowId);
+          await chrome.windows.update(windowId, { state: "normal", focused: false });
+          await swSleep(350);
+        }
+      } catch (_) {}
       if (!tab.active) {
         await chrome.tabs.update(tabId, { active: true });
         await swSleep(380);
@@ -721,15 +731,25 @@ async function withBriefTabActivation(tabId, fn) {
       return await fn();
     } finally {
       activationPendingCount = Math.max(0, activationPendingCount - 1);
-      if (activationPendingCount === 0 && savedOrigActiveTabByWindow.size > 0) {
-        for (const [, origTabId] of savedOrigActiveTabByWindow.entries()) {
-          if (typeof origTabId === "number") {
+      if (activationPendingCount === 0) {
+        if (savedOrigActiveTabByWindow.size > 0) {
+          for (const [, origTabId] of savedOrigActiveTabByWindow.entries()) {
+            if (typeof origTabId === "number") {
+              try {
+                await chrome.tabs.update(origTabId, { active: true });
+              } catch (_) {}
+            }
+          }
+          savedOrigActiveTabByWindow.clear();
+        }
+        if (savedMinimizedWindows.size > 0) {
+          for (const winId of savedMinimizedWindows) {
             try {
-              await chrome.tabs.update(origTabId, { active: true });
+              await chrome.windows.update(winId, { state: "minimized" });
             } catch (_) {}
           }
+          savedMinimizedWindows.clear();
         }
-        savedOrigActiveTabByWindow.clear();
       }
     }
   };
