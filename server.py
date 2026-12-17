@@ -285,7 +285,12 @@ class GeminiBridge:
                 "managedSessions": data.get("managedSessions", []),
                 "connectedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            logger.info("扩展握手完成: %s", self.ext_info)
+            logger.info(
+                "扩展握手完成: version=%s tabs=%d managedSessions=%d",
+                self.ext_info.get("version"),
+                len(self.ext_info.get("geminiTabs") or []),
+                len(self.ext_info.get("managedSessions") or []),
+            )
             return
         if msg_type == "ping":
             if self.ws and not self.ws.closed:
@@ -441,9 +446,24 @@ mcp = FastMCP(
 
 
 @mcp.tool()
-async def gemini_web_status() -> str:
-    """检查本地 Bridge 与 Chrome 扩展连接状态及当前 Gemini 标签页情况。"""
+async def gemini_web_status(include_all_sessions: bool = False) -> str:
+    """
+    检查本地 Bridge 与 Chrome 扩展连接状态及当前 Gemini 标签页情况。
+
+    Args:
+        include_all_sessions: 默认 False，仅返回当前打开着标签页的活跃会话及总数统计（避免大量历史会话撑爆上下文）；传 True 返回全部历史会话映射。
+    """
     status = await bridge.get_status()
+    if not include_all_sessions and isinstance(status, dict):
+        ext = status.get("extensionInfo")
+        if isinstance(ext, dict) and isinstance(ext.get("managedSessions"), list):
+            all_sess = ext["managedSessions"]
+            active_sess = [s for s in all_sess if isinstance(s, dict) and s.get("tabId") is not None]
+            ext = dict(ext)
+            ext["managedSessionTotalCount"] = len(all_sess)
+            ext["managedSessions"] = active_sess
+            status = dict(status)
+            status["extensionInfo"] = ext
     return json.dumps(status, ensure_ascii=False, indent=2)
 
 
