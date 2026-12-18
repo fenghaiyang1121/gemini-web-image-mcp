@@ -18,7 +18,9 @@ Gemini Web Image MCP Server v1.5.4 (Stdio + Local WebSocket/HTTP Bridge)
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
+import ctypes
 import hashlib
 import json
 import logging
@@ -26,6 +28,7 @@ import mimetypes
 import os
 import struct
 import sys
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -42,7 +45,7 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.5.5"
+SERVER_VERSION = "1.5.6"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GEMINI_WEB_IMAGE_PORT", "18923"))
 MAX_CONCURRENCY = max(1, int(os.environ.get("GEMINI_WEB_IMAGE_MAX_CONCURRENCY", "10")))
@@ -70,6 +73,202 @@ for _h in logging.getLogger().handlers:
     _h.addFilter(_DropDiscoverNoise())
 
 logger = logging.getLogger("gemini-web-image")
+
+
+class _Win32OffscreenWaker:
+    """Windows 专属：将最小化的 Chrome 窗口原子瞬移至屏幕可视区外并压底（HWND_BOTTOM）短暂唤醒合成器，
+    操作完成后 100% 还原原始 WINDOWPLACEMENT（含最大化记忆）并重新最小化；
+    内置 12 秒看门狗与 atexit 兜底，绝不闪屏、绝不丢窗、绝不抢前台焦点。
+    """
+
+    def __init__(self) -> None:
+        self._supported = sys.platform == "win32"
+        self._lock = threading.Lock()
+        self._orig_by_hwnd: dict[int, Any] = {}
+        self._refcount_by_hwnd: dict[int, int] = {}
+        self._tokens: dict[str, tuple[list[int], threading.Timer]] = {}
+
+        if self._supported:
+            from ctypes import wintypes
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            class WINDOWPLACEMENT(ctypes.Structure):
+                _fields_ = [
+                    ("length", wintypes.UINT),
+                    ("flags", wintypes.UINT),
+                    ("showCmd", wintypes.UINT),
+                    ("ptMinPosition", POINT),
+                    ("ptMaxPosition", POINT),
+                    ("rcNormalPosition", RECT),
+                ]
+
+            self._wintypes = wintypes
+            self._RECT = RECT
+            self._WINDOWPLACEMENT = WINDOWPLACEMENT
+            self._user32 = ctypes.windll.user32
+            atexit.register(self.restore_all)
+
+    def _find_minimized_chrome_hwnds(self, title_hint: str = "") -> list[int]:
+        if not self._supported:
+            return []
+        user32 = self._user32
+        wintypes = self._wintypes
+        matched: list[tuple[int, str]] = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        def enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd) or not user32.IsIconic(hwnd):
+                return True
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls, 128)
+            if cls.value != "Chrome_WidgetWin_1":
+                return True
+            tlen = user32.GetWindowTextLengthW(hwnd)
+            if tlen <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(tlen + 1)
+            user32.GetWindowTextW(hwnd, buf, tlen + 1)
+            title = buf.value
+            if "Chrome" in title or "Gemini" in title:
+                matched.append((int(hwnd), title))
+            return True
+
+        user32.EnumWindows(enum_cb, 0)
+        if not matched:
+            return []
+        hint = (title_hint or "").strip().lower()
+        if hint:
+            exact = [h for h, t in matched if hint in t.lower()]
+            if exact:
+                return exact
+        return [h for h, _ in matched]
+
+    def _restore_hwnd_locked(self, hwnd: int) -> None:
+        orig = self._orig_by_hwnd.pop(hwnd, None)
+        self._refcount_by_hwnd.pop(hwnd, None)
+        if orig is None:
+            return
+        user32 = self._user32
+        if not user32.IsWindow(hwnd):
+            return
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        wp = self._WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(self._WINDOWPLACEMENT)
+        wp.flags = orig.flags
+        wp.ptMinPosition = orig.ptMinPosition
+        wp.ptMaxPosition = orig.ptMaxPosition
+        wp.rcNormalPosition = orig.rcNormalPosition
+        if fg_hwnd == hwnd:
+            WPF_RESTORETOMAXIMIZED = 0x0002
+            wp.showCmd = 3 if (orig.flags & WPF_RESTORETOMAXIMIZED) else 1
+        else:
+            wp.showCmd = 7  # SW_SHOWMINNOACTIVE
+        user32.SetWindowPlacement(hwnd, ctypes.byref(wp))
+
+    def wake_offscreen(self, title_hint: str = "", max_hold_seconds: float = 12.0) -> dict[str, Any]:
+        if not self._supported:
+            return {"ok": True, "supported": False, "woken": False}
+        user32 = self._user32
+        wintypes = self._wintypes
+        with self._lock:
+            target_hwnds = list(self._orig_by_hwnd.keys())
+            for h in self._find_minimized_chrome_hwnds(title_hint):
+                if h not in target_hwnds:
+                    target_hwnds.append(h)
+            if not target_hwnds:
+                return {"ok": True, "supported": True, "woken": False, "reason": "not_minimized"}
+
+            SM_XVIRTUALSCREEN = 76
+            vleft = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+            HWND_BOTTOM = wintypes.HWND(1)
+            SWP_NOACTIVATE = 0x0010
+            SWP_NOSIZE = 0x0001
+            SWP_NOOWNERZORDER = 0x0200
+
+            woken_hwnds: list[int] = []
+            for hwnd in target_hwnds:
+                if hwnd not in self._orig_by_hwnd:
+                    wp_orig = self._WINDOWPLACEMENT()
+                    wp_orig.length = ctypes.sizeof(self._WINDOWPLACEMENT)
+                    if not user32.GetWindowPlacement(hwnd, ctypes.byref(wp_orig)):
+                        continue
+                    self._orig_by_hwnd[hwnd] = wp_orig
+                    w = max(1280, wp_orig.rcNormalPosition.right - wp_orig.rcNormalPosition.left)
+                    h = max(820, wp_orig.rcNormalPosition.bottom - wp_orig.rcNormalPosition.top)
+                    off_left = vleft - w - 3200
+                    off_top = -3200 - h
+                    wp_off = self._WINDOWPLACEMENT()
+                    wp_off.length = ctypes.sizeof(self._WINDOWPLACEMENT)
+                    wp_off.flags = 0
+                    wp_off.showCmd = 4  # SW_SHOWNOACTIVATE
+                    wp_off.ptMinPosition = wp_orig.ptMinPosition
+                    wp_off.ptMaxPosition = wp_orig.ptMaxPosition
+                    wp_off.rcNormalPosition = self._RECT(off_left, off_top, off_left + w, off_top + h)
+                    user32.SetWindowPlacement(hwnd, ctypes.byref(wp_off))
+                    user32.SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        off_left,
+                        off_top,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                    )
+                self._refcount_by_hwnd[hwnd] = self._refcount_by_hwnd.get(hwnd, 0) + 1
+                woken_hwnds.append(hwnd)
+
+            if not woken_hwnds:
+                return {"ok": True, "supported": True, "woken": False, "reason": "placement_failed"}
+
+            token = f"w32_{uuid.uuid4().hex[:10]}"
+            hold_sec = max(3.0, min(float(max_hold_seconds), 20.0))
+            timer = threading.Timer(hold_sec, self.restore, args=(token,))
+            timer.daemon = True
+            timer.start()
+            self._tokens[token] = (woken_hwnds, timer)
+            return {"ok": True, "supported": True, "woken": True, "token": token, "hwndCount": len(woken_hwnds)}
+
+    def restore(self, token: str) -> dict[str, Any]:
+        if not self._supported:
+            return {"ok": True, "supported": False, "restored": False}
+        with self._lock:
+            entry = self._tokens.pop(token, None)
+            if not entry:
+                return {"ok": True, "supported": True, "restored": False}
+            hwnds, timer = entry
+            timer.cancel()
+            restored_count = 0
+            for hwnd in hwnds:
+                cnt = self._refcount_by_hwnd.get(hwnd, 1) - 1
+                if cnt <= 0:
+                    self._restore_hwnd_locked(hwnd)
+                    restored_count += 1
+                else:
+                    self._refcount_by_hwnd[hwnd] = cnt
+            return {"ok": True, "supported": True, "restored": True, "restoredCount": restored_count}
+
+    def restore_all(self) -> None:
+        if not self._supported:
+            return
+        with self._lock:
+            for _token, (_hwnds, timer) in list(self._tokens.items()):
+                timer.cancel()
+            self._tokens.clear()
+            for hwnd in list(self._orig_by_hwnd.keys()):
+                self._restore_hwnd_locked(hwnd)
+
+
+_win32_waker = _Win32OffscreenWaker()
 
 
 def _detect_image_info(raw: bytes) -> tuple[str, tuple[int, int] | None]:
@@ -201,6 +400,7 @@ class GeminiBridge:
         app.router.add_get("/ws", self._handle_ws)
         app.router.add_get("/health", self._handle_health)
         app.router.add_post("/api/command", self._handle_http_command)
+        app.router.add_post("/api/win32_window", self._handle_win32_window)
 
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -341,6 +541,24 @@ class GeminiBridge:
             return web.json_response(result)
         except Exception as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_win32_window(self, request: web.Request) -> web.Response:
+        """Windows 屏幕外幕后唤醒/还原接口：让最小化 Chrome 在屏幕外 0 弹屏完成发送按钮点击。"""
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        action = str(data.get("action") or "").strip().lower()
+        if action == "wake_offscreen":
+            title_hint = str(data.get("titleHint") or "")
+            max_hold = float(data.get("maxHoldSeconds") or 12.0)
+            res = await asyncio.to_thread(_win32_waker.wake_offscreen, title_hint, max_hold)
+            return web.json_response(res)
+        if action == "restore":
+            token = str(data.get("token") or "")
+            res = await asyncio.to_thread(_win32_waker.restore, token)
+            return web.json_response(res)
+        return web.json_response({"ok": False, "error": f"unsupported action: {action}"}, status=400)
 
     async def _dispatch_ws(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
         if not self.extension_connected:

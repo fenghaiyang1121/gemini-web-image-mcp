@@ -3,7 +3,7 @@
 // content.js 仅执行 10ms 级原子 DOM 指令，彻底根治 Chrome 后台标签页 60 秒定时器冻结问题！
 
 const DEFAULT_PORT = 18923;
-const EXT_VERSION = "1.5.13";
+const EXT_VERSION = "1.5.14";
 const KEEPALIVE_ALARM = "gemini_web_image_keepalive";
 const GEMINI_APP_URL = "https://gemini.google.com/app";
 const MAX_OPEN_MANAGED_TABS = 12; // 最多同时常驻 12 个托管 Gemini 标签页（匹配 10 路并行），超出自动休眠释放内存（保留永久对话 URL）
@@ -701,6 +701,49 @@ let activationQueueTail = Promise.resolve();
 let activationPendingCount = 0;
 const savedOrigActiveTabByWindow = new Map();
 
+async function callWin32WindowApi(action, extra = {}) {
+  try {
+    const resp = await fetch(`http://127.0.0.1:${currentPort}/api/win32_window`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, ...extra }),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function withUnminimizedWindow(tabId, fn) {
+  let win32Token = null;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const win = await chrome.windows.get(tab.windowId);
+    if (win && win.state === "minimized") {
+      // Windows 屏幕外隐身唤醒（-3200px + HWND_BOTTOM）：0 弹屏、0 闪屏，彻底解决最小化下点击发送被吞！
+      const w32 = await callWin32WindowApi("wake_offscreen", {
+        titleHint: tab.title || "Chrome",
+        maxHoldSeconds: 12,
+      });
+      if (w32 && w32.ok && w32.woken && w32.token) {
+        win32Token = w32.token;
+        await swSleep(300);
+      }
+    }
+  } catch (_) {}
+
+  try {
+    return await fn();
+  } finally {
+    if (win32Token) {
+      try {
+        await callWin32WindowApi("restore", { token: win32Token });
+      } catch (_) {}
+    }
+  }
+}
+
 async function withBriefTabActivation(tabId, fn) {
   activationPendingCount += 1;
   const runTask = async () => {
@@ -714,12 +757,13 @@ async function withBriefTabActivation(tabId, fn) {
           savedOrigActiveTabByWindow.set(windowId, actives[0].id);
         }
       }
-      // 严禁调用 chrome.windows.update 把最小化的 Chrome 弹回桌面（Windows 下会频繁弹屏打扰用户）
-      if (!tab.active) {
-        await chrome.tabs.update(tabId, { active: true });
-        await swSleep(380);
-      }
-      return await fn();
+      return await withUnminimizedWindow(tabId, async () => {
+        if (!tab.active) {
+          await chrome.tabs.update(tabId, { active: true });
+          await swSleep(380);
+        }
+        return await fn();
+      });
     } finally {
       activationPendingCount = Math.max(0, activationPendingCount - 1);
       if (activationPendingCount === 0 && savedOrigActiveTabByWindow.size > 0) {
