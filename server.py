@@ -42,7 +42,7 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.5.4"
+SERVER_VERSION = "1.5.5"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GEMINI_WEB_IMAGE_PORT", "18923"))
 MAX_CONCURRENCY = max(1, int(os.environ.get("GEMINI_WEB_IMAGE_MAX_CONCURRENCY", "10")))
@@ -626,7 +626,7 @@ async def gemini_web_generate_image(
     reference_images: list[str] | None = None,
     new_chat: bool = False,
     use_image_tool: bool = True,
-    timeout_seconds: int = 150,
+    timeout_seconds: int = 120,
     session_id: str | None = None,
     keep_tab: bool = False,
 ) -> str:
@@ -639,7 +639,7 @@ async def gemini_web_generate_image(
         reference_images: 可选，本地参考图片文件路径列表，用于图生图/垫图/锁定画风。
         new_chat: 是否强制清空该会话重开新对话（默认 False：同一 session_id 始终复用 Gemini 中唯一的专属对话，不重复新建对话）。
         use_image_tool: 是否自动尝试开启 Gemini 网页版的「制作图片 / Create image」工具模式（默认 True）。
-        timeout_seconds: 生图等待超时秒数（默认 150 秒；若检测到文本拒绝或发送失败会提前返回）。
+        timeout_seconds: 生图等待超时秒数（默认 120 秒；若检测到文本拒绝或发送失败会提前返回）。
         session_id: 可选，传入当前会话 ID 实现 1 对 1 专属 Gemini 对话固定绑定。
         keep_tab: 仅在无 session_id 的一次性临时标签页模式下生效，默认 False。
     """
